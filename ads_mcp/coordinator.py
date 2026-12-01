@@ -19,39 +19,90 @@ server using `@mcp.tool` annotations, thereby 'coordinating' the bootstrapping
 of the server.
 """
 
+from contextlib import contextmanager
 import os
 from typing import Any
+import fastmcp
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.google import GoogleProvider
-from ads_mcp.auth_storage import create_client_storage
+from fastmcp_tasks import TasksExtension
+from ads_mcp.audit import AuditMiddleware
+from ads_mcp.auth_storage import (
+    create_audit_storage,
+    create_client_storage,
+    get_audit_storage_ttl,
+)
 
 _CLIENT_ID = os.environ.get("GOOGLE_ADS_MCP_OAUTH_CLIENT_ID")
 _CLIENT_SECRET = os.environ.get("GOOGLE_ADS_MCP_OAUTH_CLIENT_SECRET")
 _BASE_URL = os.environ.get("GOOGLE_ADS_MCP_BASE_URL", "http://localhost:8080")
 _JWT_SIGNING_KEY = os.environ.get("GOOGLE_ADS_MCP_JWT_SIGNING_KEY")
 
-if _CLIENT_ID and _CLIENT_SECRET:
-    client_storage = create_client_storage()
-    provider_kwargs: dict[str, Any] = {
-        "client_id": _CLIENT_ID,
-        "client_secret": _CLIENT_SECRET,
-        "base_url": _BASE_URL,
-        "required_scopes": [
-            "openid",
-            "https://www.googleapis.com/auth/userinfo.email",
-            "https://www.googleapis.com/auth/userinfo.profile",
-            "https://www.googleapis.com/auth/adwords",
-        ],
-    }
-    if _JWT_SIGNING_KEY:
-        provider_kwargs["jwt_signing_key"] = _JWT_SIGNING_KEY
-    if client_storage is not None:
-        provider_kwargs["client_storage"] = client_storage
 
-    auth = GoogleProvider(**provider_kwargs)
-    mcp = FastMCP("Google Ads Server", auth=auth)
-else:
-    mcp = FastMCP("Google Ads Server")
+@contextmanager
+def _default_subscriptions_listen_disabled():
+    """Disables FastMCP's subscriptions/listen unless explicitly configured.
+
+    Google Ads MCP exposes a static tool and resource catalog and never
+    publishes change notifications, so holding open `subscriptions/listen`
+    streams is unnecessary and keeps request-billed serverless instances
+    (such as Cloud Run) active until timeout. Callers that need
+    `subscriptions/listen` can opt in via FastMCP's native
+    `FASTMCP_ENABLE_SUBSCRIPTIONS_LISTEN=true` environment variable or
+    `fastmcp.settings.enable_subscriptions_listen`.
+    """
+    settings = fastmcp.settings
+    previous_value = settings.enable_subscriptions_listen
+    if "enable_subscriptions_listen" in settings.model_fields_set:
+        yield
+        return
+
+    env_settings = type(settings)()
+    effective_value = (
+        env_settings.enable_subscriptions_listen
+        if "enable_subscriptions_listen" in env_settings.model_fields_set
+        else False
+    )
+    settings.enable_subscriptions_listen = effective_value
+    try:
+        yield
+    finally:
+        settings.enable_subscriptions_listen = previous_value
+        settings.model_fields_set.discard("enable_subscriptions_listen")
+
+
+with _default_subscriptions_listen_disabled():
+    if _CLIENT_ID and _CLIENT_SECRET:
+        client_storage = create_client_storage()
+        provider_kwargs: dict[str, Any] = {
+            "client_id": _CLIENT_ID,
+            "client_secret": _CLIENT_SECRET,
+            "base_url": _BASE_URL,
+            "required_scopes": [
+                "openid",
+                "https://www.googleapis.com/auth/userinfo.email",
+                "https://www.googleapis.com/auth/userinfo.profile",
+                "https://www.googleapis.com/auth/adwords",
+            ],
+        }
+        if _JWT_SIGNING_KEY:
+            provider_kwargs["jwt_signing_key"] = _JWT_SIGNING_KEY
+        if client_storage is not None:
+            provider_kwargs["client_storage"] = client_storage
+
+        auth = GoogleProvider(**provider_kwargs)
+        mcp = FastMCP("Google Ads Server", auth=auth)
+    else:
+        mcp = FastMCP("Google Ads Server")
+
+mcp.add_extension(TasksExtension())
+mcp.add_middleware(
+    AuditMiddleware(
+        storage=create_audit_storage(),
+        ttl=get_audit_storage_ttl(),
+        server=mcp,
+    )
+)
 
 
 def initialize_and_mount_tools(parent_mcp: FastMCP) -> None:
@@ -74,6 +125,13 @@ def initialize_and_mount_tools(parent_mcp: FastMCP) -> None:
             attr_val = getattr(module, attr_name)
             if isinstance(attr_val, FastMCP):
                 category = attr_val.name
+                if (
+                    category in sub_servers
+                    and sub_servers[category] is not attr_val
+                ):
+                    raise ValueError(
+                        f"Conflicting FastMCP sub-servers registered for category '{category}'."
+                    )
                 sub_servers[category] = attr_val
 
     config = ToolsConfig.load()
@@ -95,9 +153,15 @@ def initialize_and_mount_tools(parent_mcp: FastMCP) -> None:
         # Determine prefix/namespace
         namespace_prefix = config.get_namespace_prefix(category)
 
+        # Instrument background-task tools on this sub-server for worker auditing
+        for mw in parent_mcp.middleware:
+            if isinstance(mw, AuditMiddleware):
+                mw.instrument_server(sub_mcp, namespace=namespace_prefix)
+
         # Mount the sub-server
         parent_mcp.mount(sub_mcp, namespace=namespace_prefix or None)
 
 
 # Automatically initialize and mount tools upon import
-initialize_and_mount_tools(mcp)
+with _default_subscriptions_listen_disabled():
+    initialize_and_mount_tools(mcp)
