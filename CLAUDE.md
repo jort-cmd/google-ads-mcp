@@ -61,5 +61,5 @@ is skipped locally. `noxfile.py` has the upstream lint/test sessions.
 - Tool names are namespaced (`search_search`, `customers_list_accessible_customers`, ...).
   When tools are added or renamed, per-tool permissions in the claude.ai connector
   need resetting.
-- Never deploy without explicit go-ahead. Jort usually runs `gcloud builds submit` /
-  `gcloud run services update` himself. Auto mode tends to block those commands.
+- Never deploy without explicit go-ahead. Hand `gcloud builds submit` and
+  `gcloud run services update` to Jort to run via `!`. Auto mode tends to block them.
